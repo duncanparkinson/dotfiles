@@ -1,0 +1,8 @@
+#!/bin/sh
+# Copy stdin to this Mac's clipboard and, by OSC 52, to the clipboard of the
+# terminal behind the tmux client at $1. tmux's own push from copy-mode does
+# not reach a client attached over mosh; writing OSC 52 to its tty does.
+text=$(cat)
+printf '%s' "$text" | pbcopy
+[ -w "$1" ] && printf '\033]52;c;%s\a' "$(printf '%s' "$text" | base64 | tr -d '\n')" > "$1"
+exit 0
