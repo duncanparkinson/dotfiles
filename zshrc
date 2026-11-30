@@ -246,6 +246,16 @@ claude() {
   command claude --name "$(hostname -s):$(basename "$PWD")" "$@"
 }
 
+# Open every new PR as a draft, so CODEOWNERS doesn't email the whole team on creation.
+# `gh pr create --ready` opens one as ready for review.
+gh() {
+  if [[ $1 == pr && $2 == create && -z ${@[(r)--draft]} && -z ${@[(r)-d]} ]]; then
+    if [[ -n ${@[(r)--ready]} ]]; then command gh "${@:#--ready}"; else command gh pr create --draft "${@:3}"; fi
+  else
+    command gh "$@"
+  fi
+}
+
 # Replay a stack of branches onto main, regenerating the database types on each.
 # restack [merged PR] <each remaining PR number or branch, bottom first>
 restack() {
