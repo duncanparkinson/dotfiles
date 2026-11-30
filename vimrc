@@ -855,6 +855,7 @@ let g:ycm_autoclose_preview_window_after_insertion = 1
 let g:ycm_collect_identifiers_from_comments_and_strings = 0
 let g:ycm_min_num_of_chars_for_completion = 3
 let g:ycm_always_populate_location_list = 1
+let g:UltiSnipsSnippetDirectories = ['UltiSnips', expand('~/projects/monoco/editor/UltiSnips')]
 " Remove <Tab> from maps lest YCM hijack our mapping for UltiSnips
 " let g:ycm_key_list_select_completion = ['<Down>']
 " let g:ycm_key_list_previous_completion = ['<Up>']
