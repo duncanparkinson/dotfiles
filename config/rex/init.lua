@@ -43,6 +43,23 @@ rex.action{
   end,
 }
 rex.bind("ctrl+f>shift+r", "reset_claude")
+
+rex.action{
+  name = "ask_claude",
+  title = "Ask A Temporary Claude",
+  run = function(ctx)
+    return rex.session.new_layer{
+      session_id = ctx.session_id,
+      bounds = { 0.1, 0.1, 0.8, 0.8 },
+      focus = true,
+      layout = rex.layout.block{
+        flavor = "com.superlogical.terminal.shell",
+        options = { command = { "/Users/duncan/.dotfiles/bin/rex-ask", ctx.block_id } },
+      },
+    }
+  end,
+}
+rex.bind("ctrl+f>a", "ask_claude")
 rex.bind("ctrl+f>[", "pane.copy_mode.enter")
 rex.bind("ctrl+f>z", "pane.zoom")
 rex.bind("ctrl+f>x", "pane.close")

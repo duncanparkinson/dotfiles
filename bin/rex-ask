@@ -1,0 +1,10 @@
+#!/bin/sh
+# Start a temporary Claude in the folder a Rex block is in, for a side question.
+# Usage: rex-ask BLOCK
+PATH="/opt/homebrew/bin:$HOME/.local/bin:$PATH"
+
+block=${1:?usage: rex-ask BLOCK}
+dir=$(rex block call -s "$block" -b "$block" process | jq -r '.foreground.cwd // empty')
+cd "${dir:-$HOME}" || cd "$HOME" || exit 1
+
+exec zsh -lc 'exec claude --model sonnet'
