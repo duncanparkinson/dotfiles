@@ -28,6 +28,7 @@ rex.action{
 rex.bind("ctrl+f>shift+f", "fingers")
 rex.bind("ctrl+f>[", "pane.copy_mode.enter")
 rex.bind("ctrl+f>z", "pane.zoom")
+rex.bind("ctrl+f>s", "session.switch")
 rex.bind("ctrl+f>left", "pane.focus.left")
 rex.bind("ctrl+f>right", "pane.focus.right")
 rex.bind("ctrl+f>up", "pane.focus.up")
