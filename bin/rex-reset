@@ -1,0 +1,62 @@
+#!/bin/sh
+# Clear the Claude Code session in a Rex block and resume it from its handoff:
+# types /clear, waits for it to finish, then types the prompt `handoff --then`
+# saved, or /develop. Refuses unless Claude is idle there and `handoff` left
+# something to resume for its directory.
+# BLOCK has no default: falling back to $REX_BLOCK would clear the caller.
+# Usage: rex-reset BLOCK
+PATH="/opt/homebrew/bin:$HOME/.local/bin:$PATH"
+
+block=${1:?usage: rex-reset BLOCK}
+
+next_branch() {
+  env -u CLAUDE_PID "$HOME/.claude/bin/next-branch" "$@"
+}
+
+refuse() {
+  printf 'rex-reset: %s\n' "$1" >&2
+  if [ -t 0 ]; then
+    printf 'Press enter to close. '
+    read -r _
+  fi
+  exit 1
+}
+
+submit() {
+  rex send -s "$block" -b "$block" "$1" && sleep 0.3 && rex send-key -s "$block" -b "$block" enter
+}
+
+process=$(rex block call -s "$block" -b "$block" process) || refuse "cannot read block $block"
+[ "$(printf '%s' "$process" | jq -r '.foreground.name')" = claude ] ||
+  refuse "Claude is not running in this pane"
+
+dir=$(printf '%s' "$process" | jq -r '.foreground.cwd')
+cd "$dir" || refuse "cannot enter $dir"
+prompt=$(next_branch --prompt 2>&1) ||
+  refuse "no handoff to resume, so nothing was cleared ($prompt)"
+
+if rex capture -s "$block" -b "$block" --trim | tail -n 8 | grep -q 'esc to interrupt'; then
+  refuse "Claude is still working"
+fi
+
+rex send-key -s "$block" -b "$block" ctrl+u
+submit /clear || refuse "could not type into the pane"
+
+# /clear leaves old text in the scrollback, so look only near the bottom.
+cleared() {
+  screen=$(rex capture -s "$block" -b "$block" --trim | tail -n 20)
+  case $screen in *'❯ /clear'*) return 1 ;; esac
+  case $screen in *'Claude Code v'*) return 0 ;; esac
+  return 1
+}
+
+tries=0
+sleep 0.5
+until cleared; do
+  tries=$((tries + 1))
+  [ "$tries" -lt 60 ] || refuse "/clear did not finish; type $prompt yourself"
+  sleep 0.5
+done
+
+submit "$prompt" || refuse "cleared, but could not type $prompt"
+next_branch --clear-prompt

@@ -26,6 +26,23 @@ rex.action{
   end,
 }
 rex.bind("ctrl+f>shift+f", "fingers")
+
+rex.action{
+  name = "reset_claude",
+  title = "Clear Claude And Resume Handoff",
+  run = function(ctx)
+    return rex.session.new_layer{
+      session_id = ctx.session_id,
+      bounds = { 0.2, 0.4, 0.6, 0.2 },
+      focus = true,
+      layout = rex.layout.block{
+        flavor = "com.superlogical.terminal.shell",
+        options = { command = { "/Users/duncan/.dotfiles/bin/rex-reset", ctx.block_id } },
+      },
+    }
+  end,
+}
+rex.bind("ctrl+f>shift+r", "reset_claude")
 rex.bind("ctrl+f>[", "pane.copy_mode.enter")
 rex.bind("ctrl+f>z", "pane.zoom")
 rex.bind("ctrl+f>s", "session.switch")
