@@ -1,0 +1,27 @@
+#!/bin/sh
+# Pick a URL, path, SHA or Claude Code command from a Rex block's recent
+# output: enter copies it, alt-enter opens it in vim. Stands in for
+# tmux-fingers. Usage: rex-fingers [BLOCK]
+PATH="$HOME/.fzf/bin:/opt/homebrew/bin:$PATH"
+
+block=${1:-$REX_BLOCK}
+
+matches=$(rex capture -b "$block" --unwrap --trim | tail -n 1000 | rg -oN --pcre2 \
+  -e '^  \K(?:gh|git|sh|monoco|npm|npx|cd) .+?(?=\s*$)' \
+  -e 'https?://[^\s<>"'"'"'`)\]]+' \
+  -e '(?:~|\.{1,2})?/?[\w.@-]+(?:/[\w.@-]+)+' \
+  -e '\b[0-9a-f]{7,40}\b' |
+  tail -r | awk '!seen[$0]++')
+
+[ -n "$matches" ] || exit 0
+
+out=$(printf '%s\n' "$matches" | fzf --no-sort --expect=alt-enter --prompt='copy> ') || exit 0
+key=$(printf '%s\n' "$out" | sed -n 1p)
+pick=$(printf '%s\n' "$out" | sed -n 2p)
+
+if [ "$key" = alt-enter ]; then
+  case $pick in "~/"*) pick="$HOME/${pick#\~/}" ;; esac
+  exec vim "$pick"
+fi
+
+printf '%s' "$pick" | pbcopy
