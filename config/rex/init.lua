@@ -45,6 +45,7 @@ rex.action{
 rex.bind("ctrl+f>shift+r", "reset_claude")
 rex.bind("ctrl+f>[", "pane.copy_mode.enter")
 rex.bind("ctrl+f>z", "pane.zoom")
+rex.bind("ctrl+f>x", "pane.close")
 rex.bind("ctrl+f>s", "session.switch")
 rex.bind("ctrl+f>left", "pane.focus.left")
 rex.bind("ctrl+f>right", "pane.focus.right")
