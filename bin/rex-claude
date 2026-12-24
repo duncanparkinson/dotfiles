@@ -1,0 +1,22 @@
+#!/bin/sh
+# Type TEXT into the Claude pane in this Rex tab and focus it.
+# Usage: rex-claude [--enter] TEXT
+PATH="/opt/homebrew/bin:$PATH"
+
+enter=
+[ "$1" = --enter ] && { enter=1; shift; }
+text=${1:?usage: rex-claude [--enter] TEXT}
+
+blocks=$(rex block ls --json) || exit 1
+window=$(printf '%s' "$blocks" | jq -r --arg me "$REX_BLOCK" '.blocks[] | select(.block_id == $me) | .window_id')
+
+for block in $(printf '%s' "$blocks" | jq -r --arg w "$window" --arg me "$REX_BLOCK" '.blocks[] | select(.window_id == $w and .block_id != $me) | .block_id'); do
+  name=$(rex block call -b "$block" process 2>/dev/null | jq -r '.foreground.name // empty')
+  [ "$name" = claude ] || continue
+  rex send -b "$block" "$text" || exit 1
+  [ -n "$enter" ] && { sleep 0.2; rex send-key -b "$block" enter; }
+  exec rex focus "$block"
+done
+
+echo 'no Claude pane in this tab' >&2
+exit 1

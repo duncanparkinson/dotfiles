@@ -490,6 +490,41 @@ nnoremap <silent> <C-h> :<C-u>call <SID>Navigate('h', 'left')<CR>
 nnoremap <silent> <C-l> :<C-u>call <SID>Navigate('l', 'right')<CR>
 nnoremap <silent> <C-k> :<C-u>call <SID>Navigate('k', 'up')<CR>
 nnoremap <silent> <C-j> :<C-u>call <SID>Navigate('j', 'down')<CR>
+
+let g:claude_code_map_extended_keys = 0
+let s:review = '/tmp/claude-review-' . $USER . '.txt'
+let s:review_seen = getftime(s:review)
+
+function! s:ToClaude(args) abort
+  let l:out = system('~/.dotfiles/bin/rex-claude ' . a:args)
+  if v:shell_error | echohl ErrorMsg | echo trim(l:out) | echohl None | endif
+endfunction
+
+function! s:Ref(first, last) abort
+  call s:ToClaude(shellescape('@' . expand('%:p') . '#L' . a:first . '-' . a:last . ' '))
+endfunction
+
+function! s:Review() abort
+  update
+  call s:ToClaude('--enter ' . shellescape('Review ' . expand('%:p') . '. Do not edit it. Write findings to ' . s:review . ', one per line, as /absolute/path:line: finding'))
+endfunction
+
+function! s:LoadReview() abort
+  if getftime(s:review) <= s:review_seen | return | endif
+  let s:review_seen = getftime(s:review)
+  execute 'cgetfile ' . s:review
+  echom 'Claude review loaded: ' . len(getqflist()) . ' lines, ]q to step through'
+endfunction
+
+command! -range Ask call s:Ref(<line1>, <line2>)
+nnoremap <silent> <leader>cl :Ask<CR>
+xnoremap <silent> <leader>cl :Ask<CR>
+nnoremap <silent> <leader>cr :call <SID>Review()<CR>
+
+augroup Claude
+  autocmd!
+  autocmd FocusGained,BufEnter,CursorHold * if mode() ==# 'n' && empty(getcmdwintype()) | silent! checktime | call s:LoadReview() | endif
+augroup END
 nmap <C-t> <esc>:tabnew<CR>
 nmap <C-w>t <esc>:tabnew<CR>
 nnoremap <silent> vv :wincmd v<cr>
