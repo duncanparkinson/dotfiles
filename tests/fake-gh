@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""A stand-in for `gh`, backed by a JSON file and a bare git repo, for test_land_prs.py."""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+
+STORE = os.environ["FAKE_GH_STORE"]
+BARE = os.environ["FAKE_GH_BARE"]
+store = json.load(open(STORE))
+args = sys.argv[1:]
+
+
+def git(*command, **kwargs):
+    done = subprocess.run(["git", "-C", BARE, *command], capture_output=True, text=True, **kwargs)
+    if done.returncode != 0:
+        sys.exit(f"fake-gh git {command}: {done.stdout}{done.stderr}")
+    return done.stdout.strip()
+
+
+def save():
+    json.dump(store, open(STORE, "w"), indent=2)
+
+
+def head(pr):
+    return pr.get("merged_head") or git("rev-parse", f"refs/heads/{pr['branch']}")
+
+
+def above(number):
+    stack = store["prs"][number].get("stack")
+    return [p for n, p in store["prs"].items() if stack and p.get("stack") == stack and int(n) > int(number)]
+
+
+def rebase_stack(moves):
+    with tempfile.TemporaryDirectory() as scratch:
+        def in_clone(*command):
+            subprocess.run(["git", "-C", scratch, *command], check=True, capture_output=True)
+
+        in_clone("clone", "-q", BARE, ".")
+        onto = git("rev-parse", "main")
+        for branch, upstream in moves:
+            in_clone("checkout", "-q", branch)
+            in_clone("rebase", "-q", "--onto", onto, upstream)
+            in_clone("push", "-q", "--force", "origin", branch)
+            onto = git("rev-parse", branch)
+
+
+def view(number):
+    if store.get("rebase_in") is not None:
+        store["rebase_in"] -= 1
+        if store["rebase_in"] < 0:
+            store.pop("rebase_in")
+            rebase_stack(store.pop("rebase_moves"))
+        save()
+    pr = store["prs"][number]
+    return {"number": int(number), "title": pr["title"], "state": pr["state"], "isDraft": pr["draft"],
+            "headRefName": pr["branch"], "headRefOid": head(pr), "baseRefName": pr["base"],
+            "author": {"login": pr.get("author", "me")}, "isCrossRepository": False,
+            "mergeCommit": {"oid": pr["merge"]} if pr.get("merge") else None}
+
+
+def commit_on_main(name):
+    blob = git("hash-object", "-w", "--stdin", input=name)
+    env = {**os.environ, "GIT_INDEX_FILE": f"{BARE}/fake-index"}
+    git("read-tree", "main", env=env)
+    git("update-index", "--add", "--cacheinfo", f"100644,{blob},{name}", env=env)
+    tree = git("write-tree", env=env)
+    git("update-ref", "refs/heads/main", git("commit-tree", tree, "-p", "main", "-m", name))
+
+
+def pr_at(sha):
+    return next(p for p in store["prs"].values() if p["state"] == "OPEN" and head(p) == sha)
+
+
+def check_runs(sha):
+    pr = pr_at(sha)
+    if pr.get("polled") != sha:
+        pr["polled"] = sha
+        if store["main_moves"]:
+            commit_on_main(store["main_moves"].pop(0))
+        save()
+        return []
+    outcomes = store["outcomes"].get(pr["branch"], [])
+    conclusion = outcomes[0] if outcomes else "success"
+    return [{"id": store["attempt"] * 10 + i, "name": name, "status": "completed",
+             "conclusion": conclusion if name == "db" else "success"}
+            for i, name in enumerate(("unit", "db", "optional"))]
+
+
+def merge(number):
+    pr = store["prs"][number]
+    sha = args[args.index("--match-head-commit") + 1]
+    if pr["draft"] or pr["base"] != "main" or head(pr) != sha or "--admin" not in args:
+        sys.exit(f"fake-gh refuses to merge {number}: {pr}")
+    if store.get("race"):
+        commit_on_main(store.pop("race"))
+    tree = git("merge-tree", "--write-tree", "main", sha).splitlines()[0]
+    pr.update(state="MERGED", merged_head=sha,
+              merge=git("commit-tree", tree, "-p", "main", "-m", f"{pr['title']} (#{number})"))
+    git("update-ref", "refs/heads/main", pr["merge"])
+    git("update-ref", "-d", f"refs/heads/{pr['branch']}")
+    higher = above(number)
+    if higher:
+        higher[0]["base"] = "main"
+        if store.get("github_rebases", True):
+            tips = [sha] + [head(p) for p in higher]
+            store["rebase_moves"] = [(p["branch"], tip) for p, tip in zip(higher, tips)]
+            store["rebase_in"] = 3
+
+
+store["calls"].append(" ".join(args))
+save()
+if store.get("die_after") and " ".join(args).startswith(store["die_after"]):
+    store.pop("die_after")
+    kill = True
+else:
+    kill = False
+
+out = None
+if args[:2] == ["api", "user"]:
+    out = {"login": "me"}
+elif args[0] == "api":
+    path = args[1].split("/", 3)[3]
+    if path.startswith("pulls/"):
+        stack = store["prs"][path.split("/")[1]].get("stack")
+        out = {"stack": {"number": stack} if stack else None}
+    elif path == "rules/branches/main":
+        out = [{"type": "deletion", "parameters": None},
+               {"type": "required_status_checks",
+                "parameters": {"required_status_checks": [{"context": "unit"}, {"context": "db"}]}}]
+    else:
+        out = {"check_runs": check_runs(path.split("/")[1])}
+elif args[:2] == ["pr", "view"]:
+    out = view(args[2])
+elif args[:2] == ["pr", "list"]:
+    out = [{"number": int(n), "baseRefName": p["base"]} for n, p in store["prs"].items() if p["state"] == "OPEN"]
+elif args[:2] == ["pr", "edit"]:
+    if store["prs"][args[2]].get("stack"):
+        sys.exit("fake-gh: the base of a stacked PR is GitHub's to change")
+    store["prs"][args[2]]["base"] = args[args.index("--base") + 1]
+elif args[:2] == ["pr", "ready"]:
+    store["prs"][args[2]]["draft"] = False
+elif args[:2] == ["pr", "merge"]:
+    merge(args[2])
+elif args[:2] == ["run", "list"]:
+    outcomes = store["outcomes"].get(pr_at(args[args.index("--commit") + 1])["branch"], [])
+    out = [{"databaseId": 7, "status": "completed", "conclusion": outcomes[0] if outcomes else "success"}]
+elif args[:2] == ["run", "rerun"]:
+    store["attempt"] += 1
+    for outcomes in store["outcomes"].values():
+        outcomes[:1] = []
+else:
+    sys.exit(f"fake-gh does not know: {args}")
+save()
+if kill:
+    os.kill(os.getppid(), 9)
+if out is not None:
+    print(json.dumps(out))

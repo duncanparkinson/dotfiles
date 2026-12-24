@@ -1,0 +1,550 @@
+#!/usr/bin/env python3
+"""Squash-merge a list of your own open PRs into main, one at a time, in order.
+
+Each PR is rebased onto the latest main in a separate clone, pushed with a lease,
+and merged with --admin once every check main requires has passed on that commit.
+--admin skips the required review AND the required checks, so the check polling
+here is the only thing that keeps a failing PR out of main.
+
+When a PR in a GitHub stack merges, GitHub retargets the next one and force-pushes
+every branch above it. That is waited for, and used only if it holds the same
+files as rebasing here would give.
+
+It stops, and never skips, on a conflict, a second CI failure or anything it did
+not expect. Fix it as the message says, then run `land-prs --resume`.
+
+Usage: land-prs --dry-run 1189 1190 ...
+       land-prs 1189 1190 ...
+       land-prs --resume
+       land-prs --status
+"""
+import argparse
+import fcntl
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+TRUNK = "main"
+CHECK_TIMEOUT = 90 * 60
+MAX_REBASES = 4
+MAX_READ_FAILURES = 20
+POLL = float(os.environ.get("LAND_PRS_POLL", "30"))
+STACK_TIMEOUT = float(os.environ.get("LAND_PRS_STACK_TIMEOUT", "180"))
+HOME = os.environ.get("LAND_PRS_HOME", os.path.expanduser("~/.local/state/land-prs"))
+
+
+class Stop(Exception):
+    pass
+
+
+class CommandFailed(Exception):
+    pass
+
+
+def slug_of(url):
+    match = re.search(r"([^/:]+/[^/:]+?)(?:\.git)?/?$", url.strip())
+    if not match:
+        raise Stop(f"cannot read owner/repo from origin: {url}")
+    return match.group(1)
+
+
+def order_problems(numbers, prs, all_open, me):
+    problems = []
+    if len(set(numbers)) != len(numbers):
+        problems.append("a PR is listed twice")
+    branch_at = {prs[n]["headRefName"]: i for i, n in enumerate(numbers)}
+    for i, n in enumerate(numbers):
+        pr = prs[n]
+        if pr["state"] != "OPEN":
+            problems.append(f"#{n} is {pr['state'].lower()}")
+        if pr["author"]["login"] != me:
+            problems.append(f"#{n} belongs to {pr['author']['login']}")
+        if pr["isCrossRepository"]:
+            problems.append(f"#{n} comes from a fork")
+        base = pr["baseRefName"]
+        if base != TRUNK and branch_at.get(base, i) >= i:
+            problems.append(f"#{n} is based on {base}, which is not earlier in the list")
+    for other in all_open:
+        if other["baseRefName"] in branch_at and other["number"] not in prs:
+            problems.append(f"#{other['number']} is based on {other['baseRefName']} but is not in the list")
+    return problems
+
+
+def judge_checks(required, runs, superseded=()):
+    """('passed' | 'failed' | 'pending', names). Only `success` passes; a missing check is pending."""
+    latest = {}
+    for run in runs:
+        if run["id"] in superseded:
+            continue
+        if run["name"] not in latest or run["id"] > latest[run["name"]]["id"]:
+            latest[run["name"]] = run
+    failed = [n for n in required if n in latest and latest[n]["status"] == "completed"
+              and latest[n]["conclusion"] != "success"]
+    if failed:
+        return "failed", failed
+    pending = [n for n in required if n not in latest or latest[n]["status"] != "completed"]
+    return ("pending", pending) if pending else ("passed", [])
+
+
+def next_pr(state):
+    return next((n for n in state["order"] if state["prs"][str(n)]["status"] != "merged"), None)
+
+
+def log(message):
+    print(f"{time.strftime('%H:%M:%S')}  {message}", flush=True)
+
+
+def run(args, cwd=None, timeout=900):
+    env = {**os.environ, "GIT_EDITOR": "true", "GIT_TERMINAL_PROMPT": "0", "GH_PROMPT_DISABLED": "1"}
+    try:
+        done = subprocess.run(args, cwd=cwd, env=env, capture_output=True, text=True,
+                              timeout=timeout, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        raise CommandFailed(f"timed out: {' '.join(args)}")
+    if done.returncode != 0:
+        raise CommandFailed(f"{' '.join(args)}\n{(done.stdout + done.stderr).strip()}")
+    return done.stdout.strip()
+
+
+def read(args, cwd=None):
+    for attempt in range(MAX_READ_FAILURES):
+        try:
+            return run(args, cwd)
+        except CommandFailed as failure:
+            permanent = re.search(r"HTTP (401|404|422)|Could not resolve to a", str(failure))
+            if permanent or attempt == MAX_READ_FAILURES - 1:
+                raise
+            if attempt == 0:
+                log(f"retrying: {str(failure).splitlines()[-1]}")
+            time.sleep(POLL)
+
+
+class Github:
+    def __init__(self, slug):
+        self.slug = slug
+
+    def api(self, path):
+        return json.loads(read(["gh", "api", f"repos/{self.slug}/{path}"]))
+
+    def pr(self, number):
+        fields = ("number,title,state,isDraft,headRefName,headRefOid,baseRefName,author,"
+                  "isCrossRepository,mergeCommit")
+        return json.loads(read(["gh", "pr", "view", str(number), "-R", self.slug, "--json", fields]))
+
+    def stack_of(self, number):
+        return (self.api(f"pulls/{number}").get("stack") or {}).get("number")
+
+    def open_prs(self):
+        return json.loads(read(["gh", "pr", "list", "-R", self.slug, "--state", "open",
+                                "--limit", "500", "--json", "number,baseRefName"]))
+
+    def me(self):
+        return json.loads(read(["gh", "api", "user"]))["login"]
+
+    def required_checks(self):
+        names = [check["context"] for rule in self.api(f"rules/branches/{TRUNK}")
+                 if rule["type"] == "required_status_checks"
+                 for check in rule["parameters"]["required_status_checks"]]
+        if not names:
+            raise Stop(f"GitHub lists no required checks for {TRUNK}, so there is nothing to wait for")
+        return names
+
+    def check_runs(self, sha):
+        return self.api(f"commits/{sha}/check-runs?per_page=100")["check_runs"]
+
+    def workflow_runs(self, sha):
+        return json.loads(read(["gh", "run", "list", "-R", self.slug, "--commit", sha,
+                                "--json", "databaseId,status,conclusion"]))
+
+
+class Lander:
+    def __init__(self, gh, folder, state):
+        self.gh = gh
+        self.clone = os.path.join(folder, "clone")
+        self.state_path = os.path.join(folder, "state.json")
+        self.state = state
+
+    def save(self):
+        with open(f"{self.state_path}.tmp", "w") as handle:
+            json.dump(self.state, handle, indent=2)
+        os.replace(f"{self.state_path}.tmp", self.state_path)
+
+    def git(self, *args):
+        return run(["git", *args], self.clone)
+
+    def fetch(self):
+        read(["git", "fetch", "--prune", "--quiet", "origin"], self.clone)
+
+    def is_ancestor(self, older, newer):
+        return subprocess.run(["git", "merge-base", "--is-ancestor", older, newer],
+                              cwd=self.clone, capture_output=True).returncode == 0
+
+    def rebasing(self):
+        return any(os.path.isdir(os.path.join(self.clone, ".git", d))
+                   for d in ("rebase-merge", "rebase-apply"))
+
+    def commits(self, old, new):
+        return self.git("log", "--reverse", "--format=%s", f"{old}..{new}").splitlines()
+
+    def hand_over(self, pr, onto, reason):
+        pr["handed_over"] = onto
+        self.save()
+        raise Stop(f"#{pr['number']}: {reason}\n"
+                   f"The clone is {self.clone}\n"
+                   f"Get it right there, commit it, then run `land-prs --resume` to use the result.")
+
+    def rebase(self, pr, onto):
+        """The PR's own commits on top of `onto`; returns the new head."""
+        handed = pr.get("handed_over")
+        if handed:
+            if self.rebasing():
+                raise Stop(f"#{pr['number']}: the rebase in {self.clone} is not finished")
+            if self.git("status", "--porcelain", "--untracked-files=no"):
+                raise Stop(f"#{pr['number']}: {self.clone} has uncommitted changes")
+            head = self.git("rev-parse", "HEAD")
+            on_branch = self.git("rev-parse", "--abbrev-ref", "HEAD") == f"land/{pr['number']}"
+            del pr["handed_over"]
+            if on_branch and head != handed and self.is_ancestor(handed, head):
+                log(f"#{pr['number']} using the result you left in the clone")
+                pr["resolved"] = {"head": head, "onto": handed}
+                self.save()
+        start, upstream = pr["head"], pr["upstream"]
+        if pr.get("resolved"):
+            start, upstream = pr["resolved"]["head"], pr["resolved"]["onto"]
+        if upstream == onto:
+            return start
+        if self.rebasing():
+            self.git("rebase", "--abort")
+        self.git("checkout", "--quiet", "--force", "-B", f"land/{pr['number']}", start)
+        before = self.commits(upstream, start)
+        try:
+            self.git("rebase", "--onto", onto, upstream)
+        except CommandFailed as failure:
+            if not self.rebasing():
+                raise
+            self.hand_over(pr, onto, f"the rebase stopped on a conflict\n{failure}")
+        head = self.git("rev-parse", "HEAD")
+        after = self.commits(onto, head)
+        if after != before:
+            self.hand_over(pr, onto, "the rebase dropped or changed commits\n"
+                                     f"before: {before}\nafter:  {after}")
+        return head
+
+    def check_migrations(self, pr, head):
+        script = os.path.join(self.clone, "tools", "check_migration_order.sh")
+        self.git("checkout", "--quiet", "--force", "-B", f"land/{pr['number']}", head)
+        if not os.path.exists(script):
+            return
+        try:
+            run(["bash", script], self.clone)
+        except CommandFailed as failure:
+            self.hand_over(pr, self.git("rev-parse", f"origin/{TRUNK}"), str(failure))
+
+    def push(self, pr, head, onto):
+        if head != pr["head"]:
+            branch = pr["branch"]
+            pr["pushing"] = {"head": head, "upstream": onto}
+            self.save()
+            log(f"#{pr['number']} pushing {head[:9]}")
+            self.git("push", "--quiet", f"--force-with-lease=refs/heads/{branch}:{pr['head']}",
+                     "origin", f"{head}:refs/heads/{branch}")
+        pr.update(head=head, upstream=onto)
+        for key in ("pushing", "resolved"):
+            pr.pop(key, None)
+        self.save()
+
+    def confirm_remote_head(self, pr, live):
+        pushing = pr.get("pushing")
+        if pushing and live["headRefOid"] == pushing["head"]:
+            pr.update(head=pushing["head"], upstream=pushing["upstream"])
+            for key in ("pushing", "resolved"):
+                pr.pop(key, None)
+            self.save()
+        elif live["headRefOid"] != pr["head"]:
+            raise Stop(f"#{pr['number']}: {pr['branch']} is at {live['headRefOid'][:9]} on GitHub,"
+                       f" not the {pr['head'][:9]} this run knows. Somebody pushed to it.\n"
+                       f"Put it back and run `land-prs --resume`, or restack by hand and start a new run.")
+
+    def github_rebased_onto(self, pr, head, parent):
+        """What GitHub rebased `pr` onto, or None if `head` is not that PR's work on its parent."""
+        if not self.is_ancestor(head, head):
+            return None
+        if parent["status"] == "merged":
+            onto = self.git("merge-base", f"origin/{TRUNK}", head)
+            landed_on = parent["merge"]
+        else:
+            onto = landed_on = parent["head"]
+        if not self.is_ancestor(landed_on, onto) or not self.is_ancestor(onto, head):
+            return None
+        if (head, onto) == (pr["head"], pr["upstream"]):
+            return onto
+        self.git("checkout", "--quiet", "--force", "--detach", pr["head"])
+        try:
+            self.git("rebase", "--onto", onto, pr["upstream"])
+        except CommandFailed:
+            if self.rebasing():
+                self.git("rebase", "--abort")
+            return None
+        return onto if self.git("rev-parse", "HEAD^{tree}") == self.git("rev-parse", f"{head}^{{tree}}") else None
+
+    def await_stack(self):
+        """After a stacked merge, take on GitHub's rebase of each PR above it."""
+        merged = self.state.get("stack_moving")
+        if merged is None:
+            return
+        by_branch = {pr["branch"]: pr for pr in self.state["prs"].values()}
+        stack = self.state["prs"][str(merged)]["stack"]
+        for number in self.state["order"][self.state["order"].index(merged) + 1:]:
+            pr = self.state["prs"][str(number)]
+            if pr["stack"] == stack and pr["base"] in by_branch:
+                self.await_rebase(pr, by_branch[pr["base"]])
+        del self.state["stack_moving"]
+        self.save()
+
+    def await_rebase(self, pr, parent):
+        number, deadline = pr["number"], time.monotonic() + STACK_TIMEOUT
+        while True:
+            live = self.gh.pr(number)
+            self.fetch()
+            head = live["headRefOid"]
+            onto = self.github_rebased_onto(pr, head, parent)
+            if onto and (parent["status"] != "merged" or live["baseRefName"] == TRUNK):
+                if head != pr["head"]:
+                    log(f"#{number} rebased by GitHub to {head[:9]}")
+                pr.update(head=head, upstream=onto)
+                self.save()
+                return
+            if time.monotonic() > deadline:
+                if head == pr["head"]:
+                    log(f"#{number} was not rebased by GitHub; it will be rebased here")
+                    return
+                raise Stop(f"#{number}: {pr['branch']} is now at {head[:9]}, which is not a rebase of the"
+                           f" {pr['head'][:9]} this run knows.\n"
+                           f"Look at it on GitHub, then start a new run with the PRs that are left.")
+            time.sleep(min(POLL, 5))
+
+    def wait_for_checks(self, pr):
+        sha, number = pr["head"], pr["number"]
+        required = self.gh.required_checks()
+        deadline = time.monotonic() + CHECK_TIMEOUT
+        superseded, rerun_done, said = set(), False, None
+        while True:
+            runs = self.gh.check_runs(sha)
+            verdict, names = judge_checks(required, runs, superseded)
+            if verdict == "passed":
+                log(f"#{number} all {len(required)} required checks passed on {sha[:9]}")
+                return
+            if verdict == "failed":
+                if rerun_done:
+                    raise Stop(f"#{number}: failed twice on {sha[:9]}: {', '.join(names)}")
+                workflows = self.gh.workflow_runs(sha)
+                if workflows and all(w["status"] == "completed" for w in workflows):
+                    log(f"#{number} failed: {', '.join(names)}; rerunning the failed jobs once")
+                    superseded = {r["id"] for r in runs if r["conclusion"] != "success"}
+                    for workflow in workflows:
+                        if workflow["conclusion"] != "success":
+                            run(["gh", "run", "rerun", str(workflow["databaseId"]), "--failed",
+                                 "-R", self.gh.slug])
+                    rerun_done, deadline = True, time.monotonic() + CHECK_TIMEOUT
+            if time.monotonic() > deadline:
+                raise Stop(f"#{number}: gave up waiting for {', '.join(names)}")
+            if verdict == "pending" and len(names) != said:
+                log(f"#{number} waiting for {len(names)} of {len(required)} checks")
+                said = len(names)
+            time.sleep(POLL)
+
+    def retarget(self, number):
+        if self.gh.pr(number)["baseRefName"] != TRUNK:
+            log(f"#{number} retargeting to {TRUNK}")
+            run(["gh", "pr", "edit", str(number), "-R", self.gh.slug, "--base", TRUNK])
+
+    def verify_merge(self, pr):
+        """Whether main now holds exactly the tree the checks passed on."""
+        for _ in range(10):
+            live = self.gh.pr(pr["number"])
+            if live["state"] == "MERGED" and live["mergeCommit"]:
+                break
+            time.sleep(min(POLL, 5))
+        else:
+            raise Stop(f"#{pr['number']}: GitHub does not show it as merged")
+        self.fetch()
+        merged = live["mergeCommit"]["oid"]
+        pr.update(status="merged", merge=merged)
+        if pr["stack"]:
+            self.state["stack_moving"] = pr["number"]
+        self.save()
+        if self.git("rev-parse", f"{merged}^{{tree}}") != self.git("rev-parse", f"{pr['head']}^{{tree}}"):
+            raise Stop(f"#{pr['number']} merged as {merged[:9]}, but {TRUNK} is not what the checks"
+                       f" ran on. Something else probably landed at the same moment.\n"
+                       f"Check {TRUNK} is healthy, then run `land-prs --resume` for the rest.")
+        log(f"#{pr['number']} merged as {merged[:9]}")
+
+    def land(self, pr):
+        number = pr["number"]
+        log(f"#{number} {pr['title']}")
+        for _ in range(MAX_REBASES):
+            self.fetch()
+            live = self.gh.pr(number)
+            self.confirm_remote_head(pr, live)
+            if live["state"] == "MERGED":
+                self.verify_merge(pr)
+                return
+            if live["state"] != "OPEN":
+                raise Stop(f"#{number} is {live['state'].lower()}")
+            onto = self.git("rev-parse", f"origin/{TRUNK}")
+            self.retarget(number)
+            head = self.rebase(pr, onto)
+            self.check_migrations(pr, head)
+            self.push(pr, head, onto)
+            self.wait_for_checks(pr)
+            self.fetch()
+            if self.git("rev-parse", f"origin/{TRUNK}") == onto:
+                break
+            log(f"{TRUNK} moved while #{number} was being checked; rebasing again")
+        else:
+            raise Stop(f"#{number}: {TRUNK} moved {MAX_REBASES} times during its checks")
+        for later in self.state["order"][self.state["order"].index(number) + 1:]:
+            if self.state["prs"][str(later)]["base"] == pr["branch"] and not pr["stack"]:
+                self.retarget(later)
+        if self.gh.pr(number)["isDraft"]:
+            run(["gh", "pr", "ready", str(number), "-R", self.gh.slug])
+        run(["gh", "pr", "merge", str(number), "-R", self.gh.slug, "--squash", "--admin",
+             "--match-head-commit", pr["head"]])
+        self.verify_merge(pr)
+
+    def land_all(self):
+        while (number := next_pr(self.state)) is not None:
+            self.await_stack()
+            self.land(self.state["prs"][str(number)])
+
+
+def prepare_clone(folder, url):
+    clone = os.path.join(folder, "clone")
+    if not os.path.isdir(os.path.join(clone, ".git")):
+        shutil.rmtree(f"{clone}.partial", ignore_errors=True)
+        log("cloning, the first run only")
+        run(["git", "clone", "--quiet", "--template=", url, f"{clone}.partial"], timeout=3600)
+        os.rename(f"{clone}.partial", clone)
+    for key, value in (("commit.gpgsign", "false"), ("rebase.autosquash", "false"),
+                       ("rebase.updateRefs", "false"), ("rebase.autostash", "false"),
+                       ("rerere.enabled", "false"), ("core.hooksPath", "/dev/null")):
+        run(["git", "config", key, value], clone)
+    read(["git", "fetch", "--prune", "--quiet", "origin"], clone)
+    return clone
+
+
+def unpushed(branches):
+    found = []
+    for branch in branches:
+        if subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"],
+                          capture_output=True).returncode == 0:
+            count = run(["git", "rev-list", "--count", f"refs/remotes/origin/{branch}..refs/heads/{branch}"])
+            if count != "0":
+                found.append(f"{branch} has {count} local commits that are not on GitHub")
+    return found
+
+
+def plan(gh, clone, numbers):
+    prs = {n: {**gh.pr(n), "stack": gh.stack_of(n)} for n in numbers}
+    problems = order_problems(numbers, prs, gh.open_prs(), gh.me())
+    read(["git", "fetch", "--quiet", "origin"])
+    problems += unpushed([pr["headRefName"] for pr in prs.values()])
+    head_of = {pr["headRefName"]: pr["headRefOid"] for pr in prs.values()}
+    entries = {}
+    for n in numbers:
+        pr = prs[n]
+        parent = head_of.get(pr["baseRefName"])
+        upstream = run(["git", "merge-base", parent or f"origin/{TRUNK}", pr["headRefOid"]], clone)
+        if parent and upstream != parent:
+            problems.append(f"#{n} does not contain the latest {pr['baseRefName']}; restack it first")
+        if run(["git", "rev-list", "--merges", "--count", f"{upstream}..{pr['headRefOid']}"], clone) != "0":
+            problems.append(f"#{n} contains a merge commit, which a rebase would flatten")
+        entries[str(n)] = {"number": n, "title": pr["title"], "branch": pr["headRefName"],
+                           "base": pr["baseRefName"], "head": pr["headRefOid"],
+                           "upstream": upstream, "stack": pr["stack"], "draft": pr["isDraft"], "status": "waiting"}
+    return {"order": numbers, "prs": entries}, problems
+
+
+def show(state):
+    for i, n in enumerate(state["order"], 1):
+        pr = state["prs"][str(n)]
+        notes = [pr["status"]] + (["draft: emails the code owners when it lands"] if pr["draft"] else [])
+        print(f"{i:>3}. #{n} {pr['title']}\n       {pr['branch']} <- {pr['base']}  ({'; '.join(notes)})")
+
+
+def notify(message):
+    if shutil.which("osascript"):
+        script = "on run argv\ndisplay notification (item 1 of argv) with title \"land-prs\"\nend run"
+        subprocess.run(["osascript", "-e", script, message], capture_output=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("numbers", nargs="*", type=int)
+    mode = parser.add_mutually_exclusive_group()
+    for flag in ("--dry-run", "--resume", "--status"):
+        mode.add_argument(flag, action="store_true")
+    args = parser.parse_args()
+    if bool(args.numbers) == (args.resume or args.status):
+        parser.error("give PR numbers, or --resume or --status on its own")
+    if os.environ.get("CLAUDECODE") and not (args.dry_run or args.status):
+        sys.exit("land-prs: this merges to main, so run it from your own terminal, not from Claude")
+
+    url = run(["git", "remote", "get-url", "origin"])
+    gh = Github(slug_of(url))
+    folder = os.path.join(HOME, gh.slug.replace("/", "-"))
+    os.makedirs(folder, exist_ok=True)
+    state_path = os.path.join(folder, "state.json")
+    saved = json.load(open(state_path)) if os.path.exists(state_path) else None
+    if args.status:
+        show(saved) if saved else print("no run recorded")
+        return
+
+    lock = open(os.path.join(folder, "lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise Stop("another land-prs is already running")
+    if args.resume and not saved:
+        raise Stop("there is no run to resume")
+    clone = prepare_clone(folder, url)
+
+    if args.resume:
+        state = saved
+    else:
+        state, problems = plan(gh, clone, args.numbers)
+        show(state)
+        if problems:
+            raise Stop("not started:\n  - " + "\n  - ".join(problems))
+        required = gh.required_checks()
+        print(f"\nEach waits for: {', '.join(required)}\nEach merge skips the required review.")
+        if args.dry_run:
+            print("\nDry run: nothing pushed, nothing merged.")
+            return
+        if saved and next_pr(saved) is not None:
+            print(f"\nThis replaces an unfinished run that stopped at #{next_pr(saved)}."
+                  " To carry on with that one instead, use --resume.")
+        if input(f"\nType `land {len(args.numbers)}` to start: ").strip() != f"land {len(args.numbers)}":
+            raise Stop("not started")
+
+    if shutil.which("caffeinate"):
+        subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())])
+    lander = Lander(gh, folder, state)
+    lander.save()
+    lander.land_all()
+    log(f"all {len(state['order'])} merged. Your local copies of these branches are out of date.")
+    notify(f"All {len(state['order'])} PRs merged")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (Stop, CommandFailed) as problem:
+        notify(str(problem).splitlines()[0])
+        sys.exit(f"\nland-prs stopped. {problem}")
+    except KeyboardInterrupt:
+        sys.exit("\nland-prs interrupted. `land-prs --resume` carries on.")
