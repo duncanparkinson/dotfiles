@@ -42,9 +42,10 @@ fi
 rex send-key -s "$block" -b "$block" ctrl+u
 submit /clear || refuse "could not type into the pane"
 
-# /clear leaves old text in the scrollback, so look only near the bottom.
+# /clear leaves old text in the scrollback, so look only near the bottom. A
+# full-screen Claude puts blank rows between its header and its input box.
 cleared() {
-  screen=$(rex capture -s "$block" -b "$block" --trim | tail -n 20)
+  screen=$(rex capture -s "$block" -b "$block" --trim | grep -v '^[[:space:]]*$' | tail -n 20)
   case $screen in *'❯ /clear'*) return 1 ;; esac
   case $screen in *'Claude Code v'*) return 0 ;; esac
   return 1
