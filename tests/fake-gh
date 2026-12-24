@@ -47,6 +47,9 @@ def rebase_stack(moves):
 
 
 def view(number):
+    if store.get("merging") and not store.get("merge_hangs"):
+        finish_merging()
+        save()
     if store.get("rebase_in") is not None:
         store["rebase_in"] -= 1
         if store["rebase_in"] < 0:
@@ -88,10 +91,47 @@ def check_runs(sha):
             for i, name in enumerate(("unit", "db", "optional"))]
 
 
-def merge(number):
+def merge_now(number):
     pr = store["prs"][number]
-    sha = args[args.index("--match-head-commit") + 1]
-    if pr["draft"] or pr["base"] != "main" or head(pr) != sha or "--admin" not in args:
+    if pr.get("stack"):
+        sys.exit("GraphQL: This pull request is part of a stack and must be merged using the asynchronous merge REST API.")
+    if "--admin" not in args:
+        sys.exit("fake-gh: a review is required")
+    merge(number, args[args.index("--match-head-commit") + 1])
+
+
+def request_merge(number):
+    fields = dict(a.split("=", 1) for a in args if "=" in a)
+    if store.get("merging"):
+        sys.exit("gh: A merge request is already enqueued (HTTP 409)")
+    if fields.get("merge_method") != "squash" or fields.get("merge_action") != "direct_merge":
+        sys.exit(f"fake-gh: not a direct squash merge: {fields}")
+    if "bypass_rules=true" not in args or args[args.index("bypass_rules=true") - 1] != "-F":
+        sys.exit("fake-gh: a review is required")
+    store["merging"] = {"number": number, "sha": fields["sha"], "polls": 0}
+    return {"status": "pending", "details": {"message": "Merging", "uuid": "u-1"}}
+
+
+def merge_result():
+    merging = store["merging"]
+    merging["polls"] += 1
+    if merging["polls"] == 1:
+        return {"status": "pending", "details": {"message": "Merging", "uuid": "u-1"}}
+    if store.get("merge_fails"):
+        store.pop("merging")
+        return {"status": "failed", "details": {"message": store["merge_fails"]}}
+    finish_merging()
+    return {"status": "merged", "details": {"message": "Merged", "sha": store["prs"][merging["number"]]["merge"]}}
+
+
+def finish_merging():
+    merging = store.pop("merging")
+    merge(merging["number"], merging["sha"])
+
+
+def merge(number, sha):
+    pr = store["prs"][number]
+    if pr["draft"] or pr["base"] != "main" or head(pr) != sha:
         sys.exit(f"fake-gh refuses to merge {number}: {pr}")
     if store.get("race"):
         commit_on_main(store.pop("race"))
@@ -122,7 +162,11 @@ if args[:2] == ["api", "user"]:
     out = {"login": "me"}
 elif args[0] == "api":
     path = args[1].split("/", 3)[3]
-    if path.startswith("pulls/"):
+    if path.endswith("/merge-async"):
+        out = request_merge(path.split("/")[1])
+    elif "/merge-async/" in path:
+        out = merge_result()
+    elif path.startswith("pulls/"):
         stack = store["prs"][path.split("/")[1]].get("stack")
         out = {"stack": {"number": stack} if stack else None}
     elif path == "rules/branches/main":
@@ -140,9 +184,10 @@ elif args[:2] == ["pr", "edit"]:
         sys.exit("fake-gh: the base of a stacked PR is GitHub's to change")
     store["prs"][args[2]]["base"] = args[args.index("--base") + 1]
 elif args[:2] == ["pr", "ready"]:
-    store["prs"][args[2]]["draft"] = False
+    ready = store["prs"][args[2]]
+    ready.update(draft=False, base=ready.pop("base_once_ready", ready["base"]))
 elif args[:2] == ["pr", "merge"]:
-    merge(args[2])
+    merge_now(args[2])
 elif args[:2] == ["run", "list"]:
     outcomes = store["outcomes"].get(pr_at(args[args.index("--commit") + 1])["branch"], [])
     out = [{"databaseId": 7, "status": "completed", "conclusion": outcomes[0] if outcomes else "success"}]

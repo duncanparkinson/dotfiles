@@ -2,9 +2,9 @@
 """Squash-merge a list of your own open PRs into main, one at a time, in order.
 
 Each PR is rebased onto the latest main in a separate clone, pushed with a lease,
-and merged with --admin once every check main requires has passed on that commit.
---admin skips the required review AND the required checks, so the check polling
-here is the only thing that keeps a failing PR out of main.
+and merged with your admin bypass once every check main requires has passed on that
+commit. The bypass skips the required review AND the required checks, so the check
+polling here is the only thing that keeps a failing PR out of main.
 
 When a PR in a GitHub stack merges, GitHub retargets the next one and force-pushes
 every branch above it. That is waited for, and used only if it holds the same
@@ -30,6 +30,7 @@ import time
 
 TRUNK = "main"
 CHECK_TIMEOUT = 90 * 60
+MERGE_TIMEOUT = 10 * 60
 MAX_REBASES = 4
 MAX_READ_FAILURES = 20
 POLL = float(os.environ.get("LAND_PRS_POLL", "30"))
@@ -412,9 +413,38 @@ class Lander:
                 self.retarget(later)
         if self.gh.pr(number)["isDraft"]:
             run(["gh", "pr", "ready", str(number), "-R", self.gh.slug])
-        run(["gh", "pr", "merge", str(number), "-R", self.gh.slug, "--squash", "--admin",
-             "--match-head-commit", pr["head"]])
+        if pr["stack"]:
+            self.merge_stacked(pr)
+        else:
+            run(["gh", "pr", "merge", str(number), "-R", self.gh.slug, "--squash", "--admin",
+                 "--match-head-commit", pr["head"]])
         self.verify_merge(pr)
+
+    def merge_stacked(self, pr):
+        """GitHub merges a stacked PR only through this endpoint, along with every open PR below it."""
+        number = pr["number"]
+        base = self.gh.pr(number)["baseRefName"]
+        if base != TRUNK:
+            raise Stop(f"#{number} is based on {base}, so merging it would merge the PRs below it too")
+        try:
+            answer = json.loads(run(["gh", "api", f"repos/{self.gh.slug}/pulls/{number}/merge-async",
+                                     "-X", "PUT", "-f", f"sha={pr['head']}", "-f", "merge_method=squash",
+                                     "-f", "merge_action=direct_merge", "-F", "bypass_rules=true"]))
+        except CommandFailed as failure:
+            if "HTTP 409" in str(failure):
+                raise Stop(f"#{number}: GitHub is already merging it. Give it a minute, then run"
+                           f" `land-prs --resume`.")
+            raise
+        request, deadline = answer["details"].get("uuid"), time.monotonic() + MERGE_TIMEOUT
+        while answer["status"] == "pending":
+            if time.monotonic() > deadline:
+                raise Stop(f"#{number}: GitHub has not finished merging it. Look at it on GitHub, then run"
+                           f" `land-prs --resume`.")
+            time.sleep(min(POLL, 5))
+            answer = self.gh.api(f"pulls/{number}/merge-async/{request}")
+        if answer["status"] != "merged":
+            raise Stop(f"#{number}: GitHub did not merge it ({answer['status']}):"
+                       f" {answer['details'].get('message')}")
 
     def land_all(self):
         while (number := next_pr(self.state)) is not None:

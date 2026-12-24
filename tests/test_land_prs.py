@@ -14,6 +14,7 @@ import unittest
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 SCRIPT = os.path.join(HERE, "..", "bin", "land-prs")
+STACKED_MERGE = "api repos/Org/repo/pulls/1/merge-async"
 sys.dont_write_bytecode = True
 loader = importlib.machinery.SourceFileLoader("land_prs", SCRIPT)
 land_prs = importlib.util.module_from_spec(importlib.util.spec_from_loader("land_prs", loader))
@@ -159,6 +160,9 @@ class EndToEnd(unittest.TestCase):
     def calls(self, prefix):
         return [c for c in self.after()["calls"] if c.startswith(prefix)]
 
+    def merges(self):
+        return self.calls("pr merge") + [c for c in self.calls("api") if "/merge-async -X PUT" in c]
+
     def main_log(self):
         return self.git("log", "--reverse", "--format=%s", "main", cwd=self.bare).splitlines()
 
@@ -194,6 +198,29 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(done.stdout.count("rebased by GitHub"), 3)
         self.assertNotIn("pushing", done.stdout)
         self.assertEqual(self.calls("pr edit"), [])
+        self.assertEqual(self.calls("pr merge"), [])
+
+    def test_a_stacked_merge_that_github_fails_stops_with_its_reason(self):
+        self.github_stack_of_three()
+        self.data["merge_fails"] = "Head branch was modified"
+        self.assert_stopped(self.land("1", "2", "3"), "#1: GitHub did not merge it (failed): Head branch was modified")
+        self.assertEqual(self.main_log(), ["Start"])
+
+    def test_a_stacked_pr_that_stops_targeting_main_is_not_merged(self):
+        self.add_pr(1, "a", "main", [("a1", "1")], draft=True)
+        self.data["prs"]["1"].update(stack=77, base_once_ready="lower")
+        self.assert_stopped(self.land("1"), "would merge the PRs below it too")
+        self.assertEqual(self.merges(), [])
+
+    def test_a_stacked_merge_already_under_way_is_not_requested_again(self):
+        self.github_stack_of_three()
+        self.data.update(die_after=STACKED_MERGE, merge_hangs=True)
+        self.land("1", "2", "3")
+        self.assert_stopped(self.land("--resume"), "#1: GitHub is already merging it")
+        self.data = self.after()
+        self.data.pop("merge_hangs")
+        self.write_store()
+        self.assert_landed(self.land("--resume"), [1, 2, 3])
 
     def test_a_github_stack_that_github_does_not_rebase_is_rebased_here(self):
         self.github_stack_of_three()
@@ -215,9 +242,10 @@ class EndToEnd(unittest.TestCase):
                 self.setUp()
                 self.github_stack_of_three()
                 self.data["github_rebases"] = False
-                self.data["die_after"] = "pr merge"
+                self.data["die_after"] = STACKED_MERGE
                 self.env["LAND_PRS_STACK_TIMEOUT"] = "0"
                 self.land("1", "2", "3")
+                subprocess.run(["gh", "pr", "view", "1"], env=self.env, check=True, capture_output=True)
                 self.git("fetch", "-q", "origin")
                 self.git("checkout", "-q", "b")
                 self.git("rebase", "-q", "--onto", "origin/main", "a", "b")
@@ -230,7 +258,7 @@ class EndToEnd(unittest.TestCase):
                     self.git("commit", "-q", "--amend", "--no-edit")
                 self.git("push", "-q", "--force", "origin", "b")
                 self.assert_stopped(self.land("--resume"), "which is not a rebase of")
-                self.assertEqual(len(self.calls("pr merge")), 1)
+                self.assertEqual(len(self.merges()), 1)
 
     def test_a_dry_run_changes_nothing(self):
         self.stack_of_three()
@@ -347,7 +375,8 @@ class EndToEnd(unittest.TestCase):
 
     def test_being_killed_at_any_step_still_lands_everything_once(self):
         stacks = {"api repos/Org/repo/commits": self.github_stack_of_three, "pr edit": self.stack_of_three,
-                  "pr ready": self.github_stack_of_three, "pr merge": self.github_stack_of_three}
+                  "pr ready": self.github_stack_of_three, "pr merge": self.stack_of_three,
+                  STACKED_MERGE: self.github_stack_of_three, f"{STACKED_MERGE}/": self.github_stack_of_three}
         for step, make_stack in stacks.items():
             with self.subTest(step):
                 self.doCleanups()
@@ -356,7 +385,7 @@ class EndToEnd(unittest.TestCase):
                 self.data["die_after"] = step
                 self.assertEqual(self.land("1", "2", "3").returncode, -9)
                 self.assert_landed(self.land("--resume"), [1, 2, 3])
-                self.assertEqual(len(self.calls("pr merge")), 3)
+                self.assertEqual(len(self.merges()), 3)
 
 
 if __name__ == "__main__":
