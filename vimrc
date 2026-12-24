@@ -30,7 +30,6 @@ Plug 'mbbill/undotree/'
 Plug 'nelstrom/vim-textobj-rubyblock', { 'for': 'ruby' }
 Plug 'kana/vim-textobj-user'
 Plug 'AndrewRadev/splitjoin.vim'
-Plug 'christoomey/vim-tmux-navigator'
 Plug 'farmergreg/vim-lastplace'
 Plug 'christoomey/vim-conflicted'
 Plug 'hwartig/vim-seeing-is-believing'
@@ -480,10 +479,17 @@ map <Leader>v :vnew <C-R>=expand("%:p:h") . '/'<CR>
 " ==============================
 " Window/Tab/Split Manipulation
 " ==============================
-nnoremap <silent> <C-h> <C-w>h
-nnoremap <silent> <C-l> <C-w>l
-nnoremap <silent> <C-k> <C-w>k
-nnoremap <silent> <C-j> <C-w>j
+function! s:Navigate(wincmd, direction) abort
+  let l:from = winnr()
+  execute 'wincmd ' . a:wincmd
+  if winnr() == l:from && !empty($REX_BLOCK)
+    call system('rex focus ' . a:direction)
+  endif
+endfunction
+nnoremap <silent> <C-h> :<C-u>call <SID>Navigate('h', 'left')<CR>
+nnoremap <silent> <C-l> :<C-u>call <SID>Navigate('l', 'right')<CR>
+nnoremap <silent> <C-k> :<C-u>call <SID>Navigate('k', 'up')<CR>
+nnoremap <silent> <C-j> :<C-u>call <SID>Navigate('j', 'down')<CR>
 nmap <C-t> <esc>:tabnew<CR>
 nmap <C-w>t <esc>:tabnew<CR>
 nnoremap <silent> vv :wincmd v<cr>

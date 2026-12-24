@@ -1,5 +1,20 @@
 rex.bind("ctrl+f>ctrl+f", "pane.send_key", { key = "ctrl+f" })
 rex.bind("ctrl+f>ctrl+l", "pane.send_key", { key = "ctrl+l" })
+rex.bind("ctrl+f>ctrl+h", "pane.send_key", { key = "ctrl+h" })
+rex.bind("ctrl+f>ctrl+j", "pane.send_key", { key = "ctrl+j" })
+rex.bind("ctrl+f>ctrl+k", "pane.send_key", { key = "ctrl+k" })
+
+local keeps_navigation_keys = { vim = true, nvim = true, vimdiff = true, view = true, fzf = true }
+
+for key, direction in pairs({ h = "left", j = "down", k = "up", l = "right" }) do
+  rex.bind("ctrl+" .. key, function(ctx)
+    local process = rex.block.call("com.superlogical.terminal", "process", { block_id = ctx.block_id })
+    local name = process and process.foreground and process.foreground.name
+    if keeps_navigation_keys[name] then return false end
+    rex.session.focus_direction({ direction = direction, wrap = false })
+    return true
+  end)
+end
 rex.bind("ctrl+f>r", "client.config.reload")
 rex.bind("ctrl+f>\\", "pane.split", { direction = "right" })
 rex.bind("ctrl+f>shift+\\", "pane.split", { direction = "right" })
