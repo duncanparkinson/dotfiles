@@ -161,6 +161,11 @@ _fzf_update_theme() {
 _fzf_update_theme
 add-zsh-hook precmd _fzf_update_theme
 
+# A program that exits with in-band resize reports on leaves the terminal typing
+# "8;73;328;..." at the prompt. Goes to $TTY as p10k's instant prompt captures stdout.
+_disable_resize_reports() { printf '\e[?2048l' > $TTY }
+add-zsh-hook precmd _disable_resize_reports
+
 [ -f ~/.fzf.zsh ] && source ~/.fzf.zsh
 
 # To customize prompt, run `p10k configure` or edit ~/.p10k.zsh.
