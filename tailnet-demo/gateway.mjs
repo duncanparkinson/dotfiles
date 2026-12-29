@@ -3,7 +3,7 @@ import { createTranslator, isApiPath } from "./translate.mjs";
 
 const TRANSLATED_REQUESTS = /^application\/(json|x-www-form-urlencoded)/i;
 const TRANSLATED_RESPONSES = /^(text\/(html|javascript|plain)|application\/(javascript|json|[\w.-]+\+json))/i;
-const DROPPED_HEADERS = /^(x-forwarded-|x-real-ip$|forwarded$|tailscale-)/i;
+const DROPPED_HEADERS = /^(x-forwarded-|x-real-ip$|forwarded$|tailscale-|if-none-match$|if-modified-since$)/i;
 
 function translateHeaders(headers, translate) {
   return Object.fromEntries(

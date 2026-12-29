@@ -126,6 +126,14 @@ test("relays an unchanged page without a body", async () => {
   assert.equal(response.status, 304);
 });
 
+test("fetches the current page, so a browser never keeps an old translation", async () => {
+  await fetch(`${gateway.app}/config.ts`, {
+    headers: { "if-none-match": '"a"', "if-modified-since": "Tue, 29 Dec 2026 21:00:00 GMT" },
+  });
+  assert.equal(seen.headers["if-none-match"], undefined);
+  assert.equal(seen.headers["if-modified-since"], undefined);
+});
+
 test("relays a live connection", async () => {
   const socket = net.connect(new URL(gateway.app).port, "127.0.0.1");
   await once(socket, "connect");

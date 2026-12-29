@@ -27,12 +27,16 @@ export function isApiPath(url) {
   return API_PATHS.some((path) => pathname === path || pathname.startsWith(`${path}/`));
 }
 
+function swapLocal(from, to) {
+  return [from, from.replace("127.0.0.1", "localhost")].flatMap((address) => swap(address, to));
+}
+
 export function createTranslator({ local, shared }) {
   return {
     toShared: apply([
-      ...swap(local.api, shared.app),
-      ...swap(local.app, shared.app),
-      ...swap(local.mail, shared.mail),
+      ...swapLocal(local.api, shared.app),
+      ...swapLocal(local.app, shared.app),
+      ...swapLocal(local.mail, shared.mail),
     ]),
     toLocal: apply([
       ...swap(shared.mail, local.mail),

@@ -7,7 +7,7 @@
 		<key>PATH</key>
 		<string>/Users/duncan/.local/bin:/opt/homebrew/bin:/usr/bin:/bin</string>
 		<key>TAILNET_DEMO_HOST</key>
-		<string>noco.tail6556dd.ts.net</string>
+		<string>set by install.sh</string>
 	</dict>
 	<key>KeepAlive</key>
 	<true/>
@@ -15,8 +15,7 @@
 	<string>io.drrp.tailnet-demo</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>/usr/bin/env</string>
-		<string>node</string>
+		<string>set by install.sh</string>
 		<string>/Users/duncan/.dotfiles/tailnet-demo/main.mjs</string>
 	</array>
 	<key>RunAtLoad</key>

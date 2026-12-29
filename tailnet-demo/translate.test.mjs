@@ -36,6 +36,13 @@ for (const [name, local, shared] of cases) {
   });
 }
 
+test("shares local addresses written as localhost", () => {
+  assert.equal(toShared("http://localhost:5173/home"), "https://demo.example/home");
+  assert.equal(toShared("http://localhost:54321/rest/v1"), "https://demo.example/rest/v1");
+  assert.equal(toShared("http://localhost:54324/view/1"), "https://demo.example:8444/view/1");
+  assert.equal(toShared("http://localhost:54322"), "http://localhost:54322");
+});
+
 test("leaves other ports on either host alone", () => {
   assert.equal(toShared("http://127.0.0.1:54322"), "http://127.0.0.1:54322");
   assert.equal(toLocal("https://demo.example:8443/hub"), "https://demo.example:8443/hub");
