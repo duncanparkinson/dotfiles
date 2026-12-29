@@ -25,3 +25,6 @@ if [ "$key" = alt-enter ]; then
 fi
 
 printf '%s' "$pick" | pbcopy
+# pbcopy sets this Mac's clipboard only; OSC 52 reaches Rex on another one, if the popup is still open.
+printf '\033]52;c;%s\a' "$(printf '%s' "$pick" | base64 | tr -d '\n')"
+sleep 0.3
