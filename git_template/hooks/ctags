@@ -31,5 +31,6 @@ ctags --tag-relative -R -f "$dir/tags.$$" \
   --exclude=public \
   --exclude=build \
   --exclude=dist \
+  --exclude=vim/backups \
   --languages=-javascript,sql
 mv "$dir/tags.$$" "$dir/tags"
